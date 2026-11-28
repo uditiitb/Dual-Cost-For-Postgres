@@ -28,6 +28,7 @@
 #include "optimizer/planmain.h"
 #include "optimizer/tlist.h"
 #include "parser/parsetree.h"
+#include "utils/hsearch.h"
 #include "utils/memutils.h"
 #include "utils/selfuncs.h"
 
@@ -178,7 +179,7 @@ compare_fractional_path_costs(Path *path1, Path *path2,
  * in hopes of eliminating one path or the other.)
  */
 static PathCostComparison
-compare_path_costs_fuzzily(Path *path1, Path *path2, double fuzz_factor)
+compare_path_costs_fuzzily_scalar(Path *path1, Path *path2, double fuzz_factor)
 {
 #define CONSIDER_PATH_STARTUP_COST(p)  \
 	((p)->param_info == NULL ? (p)->parent->consider_startup : (p)->parent->consider_param_startup)
@@ -235,6 +236,348 @@ compare_path_costs_fuzzily(Path *path1, Path *path2, double fuzz_factor)
 	return COSTS_EQUAL;
 
 #undef CONSIDER_PATH_STARTUP_COST
+}
+
+/*
+ * compare_path_costs_fuzzily
+ *	  DualCost wrapper around compare_path_costs_fuzzily_scalar().
+ *
+ * When enable_dualcost is on and both paths carry a cold cost, a path that
+ * wins on the usual (hot) costs but is materially worse when the cache is
+ * cold -- its cold cost exceeds the other's by more than dualcost_min_ratio
+ * -- no longer dominates: we report COSTS_DIFFERENT so that add_path()
+ * keeps both, and set_cheapest() can choose between them later.
+ *
+ * Inert unless both paths carry a cold cost (cold_total_cost > 0), and a
+ * difference in disabled_nodes still trumps everything.  Join paths never
+ * carry a cold cost, which is why add_path_precheck() needs no change.
+ */
+static PathCostComparison
+compare_path_costs_fuzzily(Path *path1, Path *path2, double fuzz_factor)
+{
+	PathCostComparison cmp;
+	double		thr;
+
+	cmp = compare_path_costs_fuzzily_scalar(path1, path2, fuzz_factor);
+
+	if (!enable_dualcost || cmp == COSTS_DIFFERENT || cmp == COSTS_EQUAL ||
+		path1->cold_total_cost <= 0 || path2->cold_total_cost <= 0 ||
+		path1->disabled_nodes != path2->disabled_nodes)
+		return cmp;
+
+	thr = Max(fuzz_factor, dualcost_min_ratio);
+
+	if (cmp == COSTS_BETTER1 &&
+		path1->cold_total_cost > path2->cold_total_cost * thr)
+		return COSTS_DIFFERENT; /* path1 wins hot, loses cold: keep both */
+	if (cmp == COSTS_BETTER2 &&
+		path2->cold_total_cost > path1->cold_total_cost * thr)
+		return COSTS_DIFFERENT; /* path2 wins hot, loses cold: keep both */
+
+	return cmp;
+}
+
+/*
+ * dualcost_path_name
+ *	  Short name of a cold-costed path's node type, for trace messages.
+ */
+static const char *
+dualcost_path_name(const Path *path)
+{
+	switch (path->pathtype)
+	{
+		case T_SeqScan:
+			return "seq";
+		case T_IndexScan:
+			return "index";
+		case T_IndexOnlyScan:
+			return "indexonly";
+		case T_BitmapHeapScan:
+			return "bitmap";
+		case T_Sort:
+			return "sort";
+		case T_Result:
+			return "result";
+		default:
+			return "other";
+	}
+}
+
+/*
+ * dualcost_expected
+ *	  Expected cost of a path at its pessimistic residency resid_lo:
+ *	  C(r) = r * hot + (1 - r) * cold.
+ */
+static inline double
+dualcost_expected(const Path *path)
+{
+	return path->resid_lo * path->total_cost +
+		(1.0 - path->resid_lo) * path->cold_total_cost;
+}
+
+/*
+ * dualcost_risk
+ *	  How much a path's cost grows when the cache is cold (cold / hot).
+ */
+static inline double
+dualcost_risk(const Path *path)
+{
+	return path->cold_total_cost / Max(path->total_cost, 1e-9);
+}
+
+/*
+ * DualCost decision memory, for hysteresis.
+ *
+ * The planner is stateless, so without memory any rule flips the plan every
+ * time the probed residency crosses the breakeven point.  Each backend
+ * therefore remembers, per (table, stock choice), which scan it chose last
+ * time, and keeps that choice while it stays within dualcost_hysteresis of
+ * the best expected cost (a Schmitt trigger).  The table is tiny and
+ * backend-local; it is simply emptied when it grows large.
+ */
+typedef struct DualCostSig
+{
+	Oid			reloid;			/* table */
+	NodeTag		scantype;		/* T_SeqScan, T_IndexScan, ... */
+	Oid			indexoid;		/* index for index paths, else InvalidOid */
+} DualCostSig;
+
+typedef struct DualCostDecision
+{
+	DualCostSig key;			/* the stock (least hot cost) choice */
+	DualCostSig chosen;			/* what DualCost chose last time */
+} DualCostDecision;
+
+#define DUALCOST_MAX_DECISIONS 1024
+
+static HTAB *dualcost_decisions = NULL;
+
+/* The scan underneath Sort / projection wrappers. */
+static const Path *
+dualcost_scan_of(const Path *path)
+{
+	for (;;)
+	{
+		if (IsA(path, SortPath))
+			path = ((const SortPath *) path)->subpath;
+		else if (IsA(path, ProjectionPath))
+			path = ((const ProjectionPath *) path)->subpath;
+		else
+			return path;
+	}
+}
+
+static void
+dualcost_sig(const Path *path, DualCostSig *sig)
+{
+	const Path *scan = dualcost_scan_of(path);
+
+	memset(sig, 0, sizeof(DualCostSig));	/* hash key: no padding garbage */
+	sig->reloid = path->cold_reloid;
+	sig->scantype = scan->pathtype;
+	sig->indexoid = IsA(scan, IndexPath) ?
+		((const IndexPath *) scan)->indexinfo->indexoid : InvalidOid;
+}
+
+static inline bool
+dualcost_sig_equal(const DualCostSig *a, const DualCostSig *b)
+{
+	return a->reloid == b->reloid && a->scantype == b->scantype &&
+		a->indexoid == b->indexoid;
+}
+
+static DualCostDecision *
+dualcost_decision(const DualCostSig *key, bool create)
+{
+	bool		found;
+
+	if (dualcost_decisions == NULL ||
+		(create && hash_get_num_entries(dualcost_decisions) >= DUALCOST_MAX_DECISIONS))
+	{
+		HASHCTL		ctl;
+
+		if (!create)
+			return NULL;
+		if (dualcost_decisions)
+			hash_destroy(dualcost_decisions);
+		ctl.keysize = sizeof(DualCostSig);
+		ctl.entrysize = sizeof(DualCostDecision);
+		ctl.hcxt = TopMemoryContext;
+		dualcost_decisions = hash_create("DualCost decisions", 64, &ctl,
+										 HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	}
+	return (DualCostDecision *) hash_search(dualcost_decisions, key,
+											create ? HASH_ENTER : HASH_FIND,
+											&found);
+}
+
+/* Is this path a candidate for the DualCost choice against 'incumbent'? */
+static inline bool
+dualcost_eligible(const Path *path, const Path *incumbent)
+{
+	return path->param_info == NULL && path->cold_total_cost > 0 &&
+		path->disabled_nodes == incumbent->disabled_nodes &&
+		path->cold_reloid == incumbent->cold_reloid;
+}
+
+/*
+ * dualcost_pick_total
+ *	  DualCost selection rule for a relation's cheapest total path.
+ *
+ * 'incumbent' is the path stock PostgreSQL would choose (least hot cost).
+ * Candidates are the unparameterized cold-costed paths of the same table
+ * with the same number of disabled nodes.  The rule:
+ *
+ * 1. best = least expected cost C(resid_lo) = r*hot + (1-r)*cold.
+ * 2. If this backend chose a different scan for the same (table, stock
+ *	  choice) last time, keep that scan unless 'best' beats it by more than
+ *	  dualcost_hysteresis (relative).  This is what stops plans flipping
+ *	  as the probed residency wobbles around the breakeven point.
+ * 3. With no previous decision, a move to a path riskier than the incumbent
+ *	  (larger cold/hot ratio) needs the same margin.
+ *
+ * With resid_lo = 1 the expected cost is the hot cost and memory is ignored,
+ * so the choice equals stock PostgreSQL.  dualcost_hysteresis = 0 gives the
+ * naive rule: plain argmin of expected cost, no memory.
+ */
+static Path *
+dualcost_pick_total(RelOptInfo *parent_rel, Path *incumbent)
+{
+	Path	   *best = incumbent;
+	Path	   *chosen;
+	const char *action = NULL;
+	DualCostSig key;
+	DualCostDecision *prev = NULL;
+	bool		use_memory;
+	double		resid;
+	ListCell   *lc;
+
+	if (!enable_dualcost || incumbent == NULL || incumbent->param_info ||
+		incumbent->cold_total_cost <= 0)
+		return incumbent;
+
+	/*
+	 * Expected cost is linear in the residency, so if no candidate is
+	 * cheaper than the incumbent when cold, the incumbent (already the
+	 * cheapest when hot) wins at every residency: keep it without probing.
+	 */
+	foreach(lc, parent_rel->pathlist)
+	{
+		Path	   *path = (Path *) lfirst(lc);
+
+		if (path != incumbent && dualcost_eligible(path, incumbent) &&
+			path->cold_total_cost < incumbent->cold_total_cost)
+			break;
+	}
+	if (lc == NULL)
+		return incumbent;
+
+	/* A choice depends on the residency: probe (once per table) */
+	resid = dualcost_path_resid(incumbent);
+	foreach(lc, parent_rel->pathlist)
+	{
+		Path	   *path = (Path *) lfirst(lc);
+
+		if (dualcost_eligible(path, incumbent))
+			path->resid_lo = resid;
+	}
+
+	foreach(lc, parent_rel->pathlist)
+	{
+		Path	   *path = (Path *) lfirst(lc);
+
+		if (dualcost_eligible(path, incumbent) &&
+			dualcost_expected(path) < dualcost_expected(best))
+			best = path;
+	}
+	chosen = best;
+
+	use_memory = dualcost_hysteresis > 0 && incumbent->resid_lo < 1.0;
+	dualcost_sig(incumbent, &key);
+	if (use_memory)
+		prev = dualcost_decision(&key, false);
+
+	if (prev)
+	{
+		DualCostSig best_sig;
+
+		dualcost_sig(best, &best_sig);
+		if (!dualcost_sig_equal(&best_sig, &prev->chosen))
+		{
+			Path	   *stay = NULL;
+
+			/* cheapest surviving path that uses the previously chosen scan */
+			foreach(lc, parent_rel->pathlist)
+			{
+				Path	   *path = (Path *) lfirst(lc);
+				DualCostSig sig;
+
+				if (!dualcost_eligible(path, incumbent))
+					continue;
+				dualcost_sig(path, &sig);
+				if (dualcost_sig_equal(&sig, &prev->chosen) &&
+					(stay == NULL || dualcost_expected(path) < dualcost_expected(stay)))
+					stay = path;
+			}
+			if (stay != NULL &&
+				dualcost_expected(stay) - dualcost_expected(best) <=
+				dualcost_hysteresis * dualcost_expected(stay))
+			{
+				chosen = stay;
+				action = "kept previous (hysteresis)";
+			}
+		}
+	}
+	else if (best != incumbent &&
+			 dualcost_risk(best) > dualcost_risk(incumbent) &&
+			 dualcost_expected(incumbent) - dualcost_expected(best) <=
+			 dualcost_hysteresis * dualcost_expected(incumbent))
+	{
+		chosen = incumbent;
+		action = "kept stock (riskier candidate, small gain)";
+	}
+
+	if (action == NULL && chosen != incumbent)
+		action = "switched";
+
+	if (use_memory)
+	{
+		DualCostDecision *d = dualcost_decision(&key, true);
+
+		dualcost_sig(chosen, &d->chosen);
+	}
+
+	if (action && message_level_is_interesting(DEBUG1))
+		elog(DEBUG1, "dualcost: %s rel=%u stock=%s(hot=%.2f cold=%.2f exp=%.2f) best=%s(hot=%.2f cold=%.2f exp=%.2f) chosen=%s resid_lo=%.4f",
+			 action,
+			 IS_SIMPLE_REL(parent_rel) ? parent_rel->relid : 0,
+			 dualcost_path_name(dualcost_scan_of(incumbent)), incumbent->total_cost,
+			 incumbent->cold_total_cost, dualcost_expected(incumbent),
+			 dualcost_path_name(dualcost_scan_of(best)), best->total_cost,
+			 best->cold_total_cost, dualcost_expected(best),
+			 dualcost_path_name(dualcost_scan_of(chosen)),
+			 incumbent->resid_lo);
+
+	return chosen;
+}
+
+/*
+ * dualcost_inherit
+ *	  Give an upper path that wraps 'subpath' (Sort, projection) a cold cost.
+ *	  The wrapper's own work is the same whether the cache is hot or cold,
+ *	  so the cold cost is the subpath's cold cost plus the wrapper's
+ *	  incremental (hot) cost.  Must be called after path->total_cost is set.
+ */
+static inline void
+dualcost_inherit(Path *path, const Path *subpath)
+{
+	if (subpath->cold_total_cost > 0)
+	{
+		path->cold_total_cost = subpath->cold_total_cost +
+			(path->total_cost - subpath->total_cost);
+		path->resid_lo = subpath->resid_lo;
+		path->cold_reloid = subpath->cold_reloid;
+	}
 }
 
 /*
@@ -366,6 +709,9 @@ set_cheapest(RelOptInfo *parent_rel)
 		}
 	}
 
+	/* DualCost: possibly prefer a path that is safer when the cache is cold */
+	cheapest_total_path = dualcost_pick_total(parent_rel, cheapest_total_path);
+
 	/* Add cheapest unparameterized path, if any, to parameterized_paths */
 	if (cheapest_total_path)
 		parameterized_paths = lcons(cheapest_total_path, parameterized_paths);
@@ -468,6 +814,27 @@ add_path(RelOptInfo *parent_rel, Path *new_path)
 	 * planner goes very long without calling add_path().
 	 */
 	CHECK_FOR_INTERRUPTS();
+
+	/*
+	 * DualCost census trace: log every cold-costed candidate before any
+	 * pruning, so offline analysis can count pairs whose hot and cold
+	 * orderings disagree.  Phase 1 only observes; nothing below uses the
+	 * cold cost.  Only base relations are traced: scan paths re-added to
+	 * upper relations (e.g. an ordered index path) would be duplicates.
+	 */
+	if (enable_dualcost && new_path->cold_total_cost > 0 &&
+		IS_SIMPLE_REL(parent_rel) && message_level_is_interesting(DEBUG1))
+	{
+		const char *ptype = dualcost_path_name(new_path);
+
+		elog(DEBUG1, "dualcost: rel=%u type=%s index=%u sorted=%d rows=%.0f total=%.2f cold=%.2f resid_lo=%.4f",
+			 parent_rel->relid, ptype,
+			 IsA(new_path, IndexPath) ?
+			 ((IndexPath *) new_path)->indexinfo->indexoid : InvalidOid,
+			 new_path->pathkeys != NIL,
+			 new_path->rows, new_path->total_cost,
+			 new_path->cold_total_cost, dualcost_path_resid(new_path));
+	}
 
 	/* Pretend parameterized paths have no pathkeys, per comment above */
 	new_path_pathkeys = new_path->param_info ? NIL : new_path->pathkeys;
@@ -2671,6 +3038,9 @@ create_projection_path(PlannerInfo *root,
 			(cpu_tuple_cost + target->cost.per_tuple) * subpath->rows;
 	}
 
+	/* DualCost: carry the subpath's cold cost through the projection */
+	dualcost_inherit(&pathnode->path, subpath);
+
 	return pathnode;
 }
 
@@ -2721,6 +3091,11 @@ apply_projection_to_path(PlannerInfo *root,
 	path->startup_cost += target->cost.startup - oldcost.startup;
 	path->total_cost += target->cost.startup - oldcost.startup +
 		(target->cost.per_tuple - oldcost.per_tuple) * path->rows;
+
+	/* DualCost: the in-place cost change applies equally when cold */
+	if (path->cold_total_cost > 0)
+		path->cold_total_cost += target->cost.startup - oldcost.startup +
+			(target->cost.per_tuple - oldcost.per_tuple) * path->rows;
 
 	/*
 	 * If the path happens to be a Gather or GatherMerge path, we'd like to
@@ -2934,6 +3309,9 @@ create_sort_path(PlannerInfo *root,
 			  subpath->pathtarget->width,
 			  0.0,				/* XXX comparison_cost shouldn't be 0? */
 			  work_mem, limit_tuples);
+
+	/* DualCost: sorting costs the same hot or cold */
+	dualcost_inherit(&pathnode->path, subpath);
 
 	return pathnode;
 }

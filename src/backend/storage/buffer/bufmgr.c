@@ -34,6 +34,7 @@
  */
 #include "postgres.h"
 
+#include <math.h>
 #include <sys/file.h>
 #include <unistd.h>
 
@@ -46,6 +47,7 @@
 #include "catalog/storage.h"
 #include "catalog/storage_xlog.h"
 #include "common/hashfn.h"
+#include "common/pg_prng.h"
 #include "executor/instrument.h"
 #include "lib/binaryheap.h"
 #include "miscadmin.h"
@@ -759,6 +761,84 @@ PrefetchSharedBuffer(SMgrRelation smgr_reln,
 	 */
 
 	return result;
+}
+
+/*
+ * BufferResidencySample -- estimate the fraction of a fork's blocks that are
+ * currently present in shared_buffers.
+ *
+ * Samples nsamples random blocks (with replacement), or probes every block if
+ * the fork has at most nsamples blocks.  Returns the sample fraction; stores
+ * in *lower_bound a one-sided 95% Wilson lower confidence bound on the true
+ * fraction (the exact fraction when every block was probed).
+ *
+ * This is a read-only lookup in the buffer mapping table, following the
+ * pattern of PrefetchSharedBuffer(): it never pins a buffer, so it cannot
+ * start or wait for I/O and does not disturb usage counts.  A buffer whose
+ * read is still in progress counts as resident.  Only shared buffers are
+ * examined; callers must not use this for relations with local buffers.
+ */
+double
+BufferResidencySample(RelFileLocator rlocator, ForkNumber forkNum,
+					  BlockNumber nblocks, int nsamples, double *lower_bound)
+{
+	const double z = 1.645;		/* one-sided 95% */
+	bool		exact;
+	int			n;
+	int			hits = 0;
+	double		p;
+	double		centre;
+	double		margin;
+
+	Assert(nsamples > 0);
+
+	exact = (nblocks <= (BlockNumber) nsamples);
+	n = exact ? (int) nblocks : nsamples;
+
+	if (n == 0)
+	{
+		/* empty relation: nothing to read, so treat as fully hot */
+		*lower_bound = 1.0;
+		return 1.0;
+	}
+
+	for (int i = 0; i < n; i++)
+	{
+		BlockNumber blk;
+		BufferTag	tag;
+		uint32		hash;
+		LWLock	   *partitionLock;
+		int			buf_id;
+
+		blk = exact ? (BlockNumber) i :
+			(BlockNumber) pg_prng_uint64_range(&pg_global_prng_state,
+											   0, nblocks - 1);
+
+		InitBufferTag(&tag, &rlocator, forkNum, blk);
+		hash = BufTableHashCode(&tag);
+		partitionLock = BufMappingPartitionLock(hash);
+
+		LWLockAcquire(partitionLock, LW_SHARED);
+		buf_id = BufTableLookup(&tag, hash);
+		LWLockRelease(partitionLock);
+
+		if (buf_id >= 0)
+			hits++;
+	}
+
+	p = (double) hits / n;
+	if (exact)
+	{
+		*lower_bound = p;
+		return p;
+	}
+
+	centre = p + z * z / (2.0 * n);
+	margin = z * sqrt(p * (1.0 - p) / n + z * z / (4.0 * n * n));
+	*lower_bound = Max(0.0, (centre - margin) / (1.0 + z * z / n));
+	/* guard against rounding pushing the bound above the estimate */
+	*lower_bound = Min(*lower_bound, p);
+	return p;
 }
 
 /*

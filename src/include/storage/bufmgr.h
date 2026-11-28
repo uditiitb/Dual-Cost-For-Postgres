@@ -231,6 +231,10 @@ extern PrefetchBufferResult PrefetchSharedBuffer(SMgrRelation smgr_reln,
 												 BlockNumber blockNum);
 extern PrefetchBufferResult PrefetchBuffer(Relation reln, ForkNumber forkNum,
 										   BlockNumber blockNum);
+extern double BufferResidencySample(RelFileLocator rlocator,
+									ForkNumber forkNum,
+									BlockNumber nblocks, int nsamples,
+									double *lower_bound);
 extern bool ReadRecentBuffer(RelFileLocator rlocator, ForkNumber forkNum,
 							 BlockNumber blockNum, Buffer recent_buffer);
 extern Buffer ReadBuffer(Relation reln, BlockNumber blockNum);

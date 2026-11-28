@@ -2026,6 +2026,17 @@ typedef struct Path
 	Cost		startup_cost;	/* cost expended before fetching any tuples */
 	Cost		total_cost;		/* total cost (assuming all tuples fetched) */
 
+	/*
+	 * DualCost: total cost if the pages the path touches are NOT cached in
+	 * shared_buffers.  0 means "not computed"; comparisons must ignore the
+	 * cold cost unless both paths carry one.
+	 */
+	Cost		cold_total_cost;
+	/* DualCost: lower bound on the fraction of pages cached; <0 = not probed */
+	double		resid_lo;
+	/* DualCost: OID of the table whose residency resid_lo describes */
+	Oid			cold_reloid;
+
 	/* sort ordering of path's output; a List of PathKey nodes; see above */
 	List	   *pathkeys;
 } Path;

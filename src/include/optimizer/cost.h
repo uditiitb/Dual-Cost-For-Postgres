@@ -73,6 +73,20 @@ extern PGDLLIMPORT bool enable_presorted_aggregate;
 extern PGDLLIMPORT bool enable_async_append;
 extern PGDLLIMPORT int constraint_exclusion;
 
+/* DualCost: hot/cold dual costing of table scans and cache-aware selection */
+extern PGDLLIMPORT bool enable_dualcost;
+extern PGDLLIMPORT double dualcost_cold_page_cost;
+extern PGDLLIMPORT int dualcost_seq_depth;
+extern PGDLLIMPORT int dualcost_index_depth;
+extern PGDLLIMPORT int dualcost_max_depth;
+extern PGDLLIMPORT int dualcost_probe_samples;
+extern PGDLLIMPORT int dualcost_min_pages;
+extern PGDLLIMPORT double dualcost_force_resid;
+extern PGDLLIMPORT double dualcost_hysteresis;
+extern PGDLLIMPORT double dualcost_min_ratio;
+extern PGDLLIMPORT double dualcost_bitmap_exponent;
+
+extern double dualcost_path_resid(Path *path);
 extern double index_pages_fetched(double tuples_fetched, BlockNumber pages,
 								  double index_pages, PlannerInfo *root);
 extern void cost_seqscan(Path *path, PlannerInfo *root, RelOptInfo *baserel,

@@ -2519,6 +2519,9 @@ SS_charge_for_initplans(PlannerInfo *root, RelOptInfo *final_rel)
 
 		path->startup_cost += initplan_cost;
 		path->total_cost += initplan_cost;
+		/* DualCost: initplans are not cold-costed; same delta when cold */
+		if (path->cold_total_cost > 0)
+			path->cold_total_cost += initplan_cost;
 		if (unsafe_initplans)
 			path->parallel_safe = false;
 	}
