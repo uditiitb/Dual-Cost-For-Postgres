@@ -29,6 +29,7 @@ SUBDIRS = \
 		  test_ddl_deparse \
 		  test_dsa \
 		  test_dsm_registry \
+		  test_dualcost \
 		  test_escape \
 		  test_extensible \
 		  test_extensions \

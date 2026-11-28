@@ -453,6 +453,7 @@
 #enable_distinct_reordering = on
 #enable_self_join_elimination = on
 #enable_eager_aggregate = on
+#enable_dualcost = off
 
 # - Planner Cost Constants -
 
@@ -467,6 +468,15 @@
 #min_parallel_index_scan_size = 512kB
 #effective_cache_size = 4GB
 #min_eager_agg_group_size = 8.0
+#dualcost_cold_page_cost = 100.0        # extra cost of one uncached page read
+#dualcost_seq_depth = 64                # I/O overlap, sequential scans
+#dualcost_index_depth = 1               # I/O overlap, plain index heap fetches
+#dualcost_max_depth = 32                # I/O overlap cap, bitmap heap scans
+#dualcost_bitmap_exponent = 2.0         # bitmap overlap growth toward sequential
+#dualcost_probe_samples = 256           # blocks sampled by residency probe
+#dualcost_min_pages = 128               # skip cold costing below this size
+#dualcost_hysteresis = 0.10             # gain needed to switch to a riskier plan
+#dualcost_min_ratio = 1.5               # cold-cost ratio to keep an extra path
 
 #jit_above_cost = 100000                # perform JIT compilation if available
                                         # and query more expensive than this;

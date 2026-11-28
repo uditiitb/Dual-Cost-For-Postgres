@@ -87,6 +87,7 @@
 
 #include "access/amapi.h"
 #include "access/htup_details.h"
+#include "access/table.h"
 #include "access/tsmapi.h"
 #include "executor/executor.h"
 #include "executor/nodeAgg.h"
@@ -105,9 +106,13 @@
 #include "optimizer/plancat.h"
 #include "optimizer/restrictinfo.h"
 #include "parser/parsetree.h"
+#include "storage/bufmgr.h"
+#include "utils/hsearch.h"
 #include "utils/lsyscache.h"
+#include "utils/rel.h"
 #include "utils/selfuncs.h"
 #include "utils/spccache.h"
+#include "utils/timestamp.h"
 #include "utils/tuplesort.h"
 
 
@@ -166,6 +171,35 @@ bool		enable_partition_pruning = true;
 bool		enable_presorted_aggregate = true;
 bool		enable_async_append = true;
 bool		enable_async_merge_append = true;
+
+/* DualCost parameters (see cost_seqscan, cost_index, cost_bitmap_heap_scan) */
+bool		enable_dualcost = false;
+double		dualcost_cold_page_cost = 100.0;
+int			dualcost_seq_depth = 64;
+int			dualcost_index_depth = 1;
+int			dualcost_max_depth = 32;
+int			dualcost_probe_samples = 256;
+int			dualcost_min_pages = 128;
+double		dualcost_force_resid = -1.0;
+double		dualcost_hysteresis = 0.10;
+double		dualcost_min_ratio = 1.5;
+double		dualcost_bitmap_exponent = 2.0;
+
+/*
+ * Backend-local cache of probe results, keyed by table OID.  An entry is
+ * reused for DUALCOST_RESID_TTL_MS, so planning the same table repeatedly
+ * (e.g. many short queries) probes it at most once per interval.
+ */
+typedef struct DualCostResidEntry
+{
+	Oid			relid;			/* hash key: table OID */
+	double		resid_lo;		/* lower bound on cached fraction */
+	TimestampTz probed_at;		/* when the probe ran */
+} DualCostResidEntry;
+
+#define DUALCOST_RESID_TTL_MS	100
+
+static HTAB *dualcost_resid_cache = NULL;
 
 typedef struct
 {
@@ -262,6 +296,94 @@ clamp_width_est(int64 tuple_width)
 
 
 /*
+ * dualcost_path_resid
+ *	  Return a pessimistic (lower-bound) estimate of the fraction of the
+ *	  heap pages of the table a cold-costed path scans (path->cold_reloid)
+ *	  that are currently in shared_buffers, and remember it in the path.
+ *
+ * Called lazily, only when a plan choice depends on it (see
+ * dualcost_pick_total), so that queries whose stock plan is best both hot
+ * and cold never pay for a probe.  The result is cached per backend for
+ * DUALCOST_RESID_TTL_MS.  dualcost_force_resid >= 0 overrides the probe,
+ * for deterministic tests.  Temporary tables live in local buffers and are
+ * treated as fully cached.  The caller's query already holds a lock on the
+ * table.
+ */
+double
+dualcost_path_resid(Path *path)
+{
+	DualCostResidEntry *entry;
+	bool		found;
+	Relation	rel;
+	double		lo = 1.0;
+	TimestampTz now;
+
+	if (path->resid_lo >= 0.0)
+		return path->resid_lo;
+	if (dualcost_force_resid >= 0.0)
+		return path->resid_lo = dualcost_force_resid;
+	Assert(OidIsValid(path->cold_reloid));
+
+	if (dualcost_resid_cache == NULL)
+	{
+		HASHCTL		hash_ctl;
+
+		hash_ctl.keysize = sizeof(Oid);
+		hash_ctl.entrysize = sizeof(DualCostResidEntry);
+		hash_ctl.hcxt = TopMemoryContext;
+		dualcost_resid_cache =
+			hash_create("DualCost residency cache", 64L, &hash_ctl,
+						HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	}
+
+	now = GetCurrentTimestamp();
+	entry = (DualCostResidEntry *) hash_search(dualcost_resid_cache,
+											   &path->cold_reloid, HASH_ENTER,
+											   &found);
+	if (found &&
+		!TimestampDifferenceExceeds(entry->probed_at, now, DUALCOST_RESID_TTL_MS))
+		return path->resid_lo = entry->resid_lo;
+
+	rel = table_open(path->cold_reloid, NoLock);
+	if (!RelationUsesLocalBuffers(rel))
+		(void) BufferResidencySample(rel->rd_locator, MAIN_FORKNUM,
+									 RelationGetNumberOfBlocks(rel),
+									 dualcost_probe_samples, &lo);
+	table_close(rel, NoLock);
+
+	entry->resid_lo = lo;
+	entry->probed_at = now;
+	return path->resid_lo = lo;
+}
+
+/*
+ * dualcost_depth
+ *	  Effective I/O overlap for a scan that reads 'pages' pages with a
+ *	  configured overlap of 'depth': at least 1, and never more than the
+ *	  number of pages read (one page cannot be overlapped with anything).
+ */
+static double
+dualcost_depth(double depth, double pages)
+{
+	return Max(1.0, Min(depth, pages));
+}
+
+/*
+ * dualcost_set_cold
+ *	  Record the cold cost of a scan path: its (hot) total cost plus the
+ *	  extra cost of the physical reads it would do with an empty cache.
+ *	  Must be called after path->total_cost is final.
+ */
+static void
+dualcost_set_cold(Path *path, PlannerInfo *root, RelOptInfo *baserel,
+				  double cold_extra)
+{
+	path->cold_total_cost = path->total_cost + Max(cold_extra, 0.0);
+	path->resid_lo = -1.0;		/* probed lazily: dualcost_path_resid() */
+	path->cold_reloid = planner_rt_fetch(baserel->relid, root)->relid;
+}
+
+/*
  * cost_seqscan
  *	  Determines and returns the cost of scanning a relation sequentially.
  *
@@ -338,6 +460,13 @@ cost_seqscan(Path *path, PlannerInfo *root,
 		(baserel->pgs_mask & enable_mask) == enable_mask ? 0 : 1;
 	path->startup_cost = startup_cost;
 	path->total_cost = startup_cost + cpu_run_cost + disk_run_cost;
+
+	/* DualCost: every page is read once, with readahead/AIO overlap */
+	if (enable_dualcost && path->parallel_workers == 0 && param_info == NULL &&
+		baserel->pages >= dualcost_min_pages)
+		dualcost_set_cold(path, root, baserel,
+						  dualcost_cold_page_cost * baserel->pages /
+						  dualcost_depth(dualcost_seq_depth, baserel->pages));
 }
 
 /*
@@ -819,6 +948,27 @@ cost_index(IndexPath *path, PlannerInfo *root, double loop_count,
 
 	path->path.startup_cost = startup_cost;
 	path->path.total_cost = startup_cost + run_cost;
+
+	/*
+	 * DualCost: heap fetches only (index pages are assumed cached).  The
+	 * uncorrelated share of the fetches is random and gets little overlap
+	 * (no index prefetching in this tree); the correlated share is
+	 * near-sequential.  Both page counts already exclude all-visible pages
+	 * for index-only scans.
+	 */
+	if (enable_dualcost && !partial_path && path->path.parallel_workers == 0 &&
+		path->path.param_info == NULL && loop_count <= 1 &&
+		baserel->pages >= dualcost_min_pages)
+	{
+		double		corr_pages = pages_fetched;
+
+		dualcost_set_cold(&path->path, root, baserel,
+						  dualcost_cold_page_cost *
+						  ((1.0 - csquared) * rand_heap_pages /
+						   dualcost_depth(dualcost_index_depth, rand_heap_pages) +
+						   csquared * corr_pages /
+						   dualcost_depth(dualcost_seq_depth, corr_pages)));
+	}
 }
 
 /*
@@ -1107,6 +1257,30 @@ cost_bitmap_heap_scan(Path *path, PlannerInfo *root, RelOptInfo *baserel,
 		(baserel->pgs_mask & enable_mask) == enable_mask ? 0 : 1;
 	path->startup_cost = startup_cost;
 	path->total_cost = startup_cost + run_cost;
+
+	/* DualCost: bitmap heap scans overlap reads by prefetching */
+	if (enable_dualcost && path->parallel_workers == 0 && param_info == NULL &&
+		loop_count <= 1 && baserel->pages >= dualcost_min_pages)
+	{
+		double		frac = Min(pages_fetched / T, 1.0);
+		double		bitmap_depth;
+		double		depth;
+
+		/*
+		 * A bitmap heap scan prefetches up to the I/O concurrency.  As it
+		 * reads a larger fraction of the table its reads become physically
+		 * sequential, so its effective overlap rises toward the sequential
+		 * depth: depth = db + (ds - db) * frac^dualcost_bitmap_exponent.
+		 */
+		bitmap_depth = Max(Min(get_tablespace_io_concurrency(baserel->reltablespace),
+							   dualcost_max_depth), 1);
+		depth = bitmap_depth +
+			Max(dualcost_seq_depth - bitmap_depth, 0) *
+			pow(frac, dualcost_bitmap_exponent);
+		depth = dualcost_depth(depth, pages_fetched);
+		dualcost_set_cold(path, root, baserel,
+						  dualcost_cold_page_cost * pages_fetched / depth);
+	}
 }
 
 /*

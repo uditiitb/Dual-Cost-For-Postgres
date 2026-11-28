@@ -1,0 +1,5 @@
+# test_dualcost extension
+comment = 'Test code for the DualCost buffer-residency probe'
+default_version = '1.0'
+module_pathname = '$libdir/test_dualcost'
+relocatable = true

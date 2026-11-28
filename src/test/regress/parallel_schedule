@@ -131,6 +131,11 @@ test: rowtypes_alter
 test: partition_join partition_prune reloptions hash_part indexing partition_aggregate partition_info tuplesort explain memoize stats predicate numa eager_aggregate planner_est attribute_version
 
 # ----------
+# DualCost cache-aware scan choice (run alone: it builds a 200k-row table)
+# ----------
+test: dualcost
+
+# ----------
 # Another group of parallel tests (compression)
 # ----------
 test: compression compression_lz4 compression_pglz cluster
